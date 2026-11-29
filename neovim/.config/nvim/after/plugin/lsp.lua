@@ -90,6 +90,7 @@ require('conform').setup {
         json = { 'prettier' },
         jsonc = { 'prettier' },
         toml = { 'taplo' },
+        yaml = { 'prettier' },
     },
     formatters = {
         prettier = {
