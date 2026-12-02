@@ -46,6 +46,9 @@ stow nvimpager
 stow git
 git config --global include.path ~/.gitconfig.d/shared
 
+# ripgrep
+stow ripgrep
+
 # Kitty terminal (https://github.com/kovidgoyal/kitty)
 brew install --cask kitty
 stow kitty

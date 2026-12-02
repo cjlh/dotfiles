@@ -19,3 +19,4 @@ set -gx PAGER nvimpager
 set -gx MANPAGER 'nvim +Man!'
 
 set -gx HOMEBREW_NO_ANALYTICS 1
+set -gx RIPGREP_CONFIG_PATH "$HOME/.config/ripgrep/config"
