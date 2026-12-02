@@ -12,6 +12,11 @@ vim.g.loaded_netrwPlugin = 1
 -- Stop the Python ftplugin overriding the Snacks.words `[[`/`]]` mappings
 vim.g.no_python_maps = 1
 
+-- Explicitly enable shared clipboard via ssh/mosh
+if vim.env.SSH_TTY then
+    vim.g.clipboard = 'osc52'
+end
+
 -- When opening directory from CLI arg, do not list contents
 local function cd_into_directory_argument()
     if vim.fn.argc(-1) ~= 1 then
