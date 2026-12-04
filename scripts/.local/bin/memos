@@ -1,0 +1,402 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["typer>=0.29", "rich>=15", "markdown-it-py[linkify]>=4"]
+# ///
+"""Create and search memos on a self-hosted Memos server (https://usememos.com).
+
+Memos are rendered as Markdown in a terminal, and printed as plain text when piped.
+Tags on a new memo's last line (e.g. "#todo #home/media") are merged with any given
+by --tag and written back as a single tag line.
+
+Configuration:
+
+Set the server URL and an access token (create one in Memos under Settings ->
+Access Tokens) in ~/.config/memos/config.toml, and make it private (chmod 600):
+
+    url = "https://memos.example.com"
+    token = "memos_pat_..."
+    one_tag_per_line = true  # show each tag on a memo's last line on its own line
+
+The `MEMOS_URL` and `MEMOS_TOKEN` environment variables override these. The URL
+defaults to http://localhost:5230.
+
+Written against the Memos 26.11 API.
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
+from enum import StrEnum
+from functools import cache
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from markdown_it import MarkdownIt
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.text import Text
+from rich.theme import Theme
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CONFIG_FILE = CONFIG_DIR / "memos" / "config.toml"
+
+# "#" then word characters, "/" (nested tags) or "-", at the start of a word, so
+# "# Heading" and "a#b" aren't tags.
+TAG = r"\w[\w/-]*"
+TAG_RE = re.compile(rf"(?<![^\s(])#({TAG})")
+TAG_NAME_RE = re.compile(TAG)
+
+GUTTER = "│ "
+AGE_UNITS = [
+    ("y", 365 * 86400),
+    ("mo", 30 * 86400),
+    ("w", 7 * 86400),
+    ("d", 86400),
+    ("h", 3600),
+    ("m", 60),
+]
+
+# Parse Markdown as Memos displays it: bare URLs with a scheme become links.
+MARKDOWN = MarkdownIt("commonmark", {"linkify": True})
+MARKDOWN.enable(["strikethrough", "table", "linkify"]).linkify.set(
+    {"fuzzy_link": False}
+)
+
+THEME = Theme(
+    {
+        "markdown.link_url": "blue",  # Rich underlines links by default
+        "memos.age": "grey50",
+        "memos.gutter": "cyan",
+        "memos.tag": "magenta",
+        "memos.match": "bold black on yellow",
+        "memos.ok": "green",
+        "memos.error": "bold red",
+        "memos.note": "dim",
+    }
+)
+console = Console(theme=THEME, highlight=False)
+err_console = Console(theme=THEME, highlight=False, stderr=True)
+
+app = typer.Typer(
+    help=__doc__,
+    no_args_is_help=True,
+    rich_markup_mode="markdown",
+    pretty_exceptions_show_locals=False,  # locals include the access token
+)
+
+
+class MemosError(Exception):
+    pass
+
+
+class Visibility(StrEnum):
+    PRIVATE = "private"
+    PROTECTED = "protected"
+    PUBLIC = "public"
+
+
+@cache
+def config() -> dict:
+    try:
+        with CONFIG_FILE.open("rb") as file:
+            return tomllib.load(file)
+    except FileNotFoundError:
+        return {}
+    except tomllib.TOMLDecodeError as error:
+        raise MemosError(f"invalid config file {CONFIG_FILE}: {error}") from None
+
+
+def base_url() -> str:
+    url = os.environ.get("MEMOS_URL") or config().get("url") or "http://localhost:5230"
+    return url.rstrip("/")
+
+
+def token() -> str:
+    if value := os.environ.get("MEMOS_TOKEN") or config().get("token"):
+        return value.strip()
+    raise MemosError(f"no access token: set token in {CONFIG_FILE} or MEMOS_TOKEN")
+
+
+def api(
+    method: str, path: str, params: dict | None = None, body: dict | None = None
+) -> dict:
+    url = f"{base_url()}/api/{path}"
+    if params := {k: v for k, v in (params or {}).items() if v is not None}:
+        url += "?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        url,
+        method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={
+            "Authorization": f"Bearer {token()}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode(errors="replace")
+        with suppress(ValueError, LookupError, TypeError):
+            detail = json.loads(detail)["message"]
+        hint = " (check your access token)" if error.code in (401, 403) else ""
+        raise MemosError(
+            f"{method} {url}: HTTP {error.code}: {detail.strip()}{hint}"
+        ) from None
+    except urllib.error.URLError as error:
+        raise MemosError(f"can't reach {base_url()}: {error.reason}") from None
+
+
+def fetch_memos(filter_expr: str | None, limit: int) -> tuple[list[dict], bool]:
+    """Return up to `limit` memos, newest first, and whether more exist."""
+    memos: list[dict] = []
+    page_token = None
+    while len(memos) < limit:
+        page_size = min(limit - len(memos), 1000)
+        page = api(
+            "GET",
+            "memos",
+            {"filter": filter_expr, "pageSize": page_size, "pageToken": page_token},
+        )
+        memos += page.get("memos", [])
+        if not (page_token := page.get("nextPageToken")):
+            break
+    return memos[:limit], bool(page_token)
+
+
+def cel_string(value: str) -> str:
+    """Quote `value` for a CEL filter: JSON string syntax is also valid CEL."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def parse_tags(values: list[str]) -> list[str]:
+    """Split comma-separated --tag values and check each is a valid tag name."""
+    tags = [tag.strip().lstrip("#") for value in values for tag in value.split(",")]
+    tags = [tag for tag in tags if tag]
+    if bad := [tag for tag in tags if not TAG_NAME_RE.fullmatch(tag)]:
+        raise typer.BadParameter(
+            f"invalid tag {bad[0]!r}: use letters, digits, _, - and /"
+        )
+    return list(dict.fromkeys(tags))
+
+
+def is_tag_line(line: str) -> bool:
+    return all(TAG_RE.fullmatch(word) for word in line.split())
+
+
+def split_tag_line(content: str) -> str:
+    """Put each tag on the memo's final tag line on a line of its own."""
+    *body, last = content.strip().splitlines() or [""]
+    if is_tag_line(last):
+        last = "\n".join(last.split())
+    return "\n".join([*body, last])
+
+
+def apply_tags(text: str, extra: list[str]) -> str:
+    """Merge tags on the last line with `extra` into a single tag line at the end."""
+    *body, last = text.strip().splitlines()
+    last_tags = TAG_RE.findall(last)
+    if is_tag_line(last):
+        tags = list(dict.fromkeys(last_tags + extra))
+    else:
+        # The last line is prose: leave its inline tags in place and add only new ones.
+        body.append(last)
+        tags = [tag for tag in extra if tag not in last_tags]
+    tag_line = " ".join(f"#{tag}" for tag in tags)
+    return "\n\n".join(part for part in ("\n".join(body).strip(), tag_line) if part)
+
+
+def link(url: str) -> Text:
+    text = Text(url, style="markdown.link_url")
+    text.stylize(f"link {url}")
+    return text
+
+
+def memo_url(memo: dict) -> str:
+    return f"{base_url()}/{memo['name']}"
+
+
+def format_age(timestamp: str) -> str:
+    seconds = (datetime.now(UTC) - datetime.fromisoformat(timestamp)).total_seconds()
+    for unit, size in AGE_UNITS:
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit} ago"
+    return "just now"
+
+
+def render_content(content: str, query: str | None) -> Text:
+    """Render Markdown behind a gutter, highlighting #tags and the search query."""
+    tokens = MARKDOWN.parse(content.strip())
+    # Keep every line break, as Memos does. Rich renders soft breaks as spaces.
+    for child in (child for token in tokens for child in token.children or []):
+        if child.type == "softbreak":
+            child.type = "hardbreak"
+    markdown = Markdown("")
+    markdown.parsed = tokens  # Rich has no option for parser plugins such as linkify.
+
+    options = console.options.update(width=max(1, console.width - len(GUTTER)))
+    lines = []
+    for segments in console.render_lines(markdown, options, pad=False):
+        line = Text.assemble(
+            (GUTTER, "memos.gutter"), *((s.text, s.style) for s in segments)
+        )
+        # Drop Markdown's padding to full width, but keep code blocks' background.
+        if not (segments and segments[-1].style and segments[-1].style.bgcolor):
+            line.rstrip()
+        lines.append(line)
+
+    rendered = Text("\n").join(lines)
+    rendered.highlight_regex(TAG_RE, "memos.tag")
+    if query:
+        rendered.highlight_regex(
+            re.compile(re.escape(query), re.IGNORECASE), "memos.match"
+        )
+    return rendered
+
+
+def show_memos(memos: list[dict], query: str | None = None) -> None:
+    """Print memos, rendered in a terminal and as plain text when piped."""
+    for index, memo in enumerate(memos):
+        if index:
+            print()
+        if console.is_terminal:
+            age = f" ({format_age(memo['createTime'])})"
+            console.print(Text.assemble(link(memo_url(memo)), (age, "memos.age")))
+            content = memo["content"]
+            if config().get("one_tag_per_line"):
+                content = split_tag_line(content)
+            console.print(render_content(content, query))
+        else:
+            created = datetime.fromisoformat(memo["createTime"]).astimezone()
+            print(f"{created:%Y-%m-%d %H:%M}  {memo_url(memo)}")
+            for line in memo["content"].strip().splitlines():
+                print(f"  {line}".rstrip())
+
+
+def note(message: str) -> None:
+    err_console.print(message, style="memos.note")
+
+
+Tags = Annotated[
+    list[str],
+    typer.Option(
+        "--tag",
+        "-t",
+        callback=parse_tags,
+        default_factory=list,
+        show_default=False,
+        metavar="TAG[,TAG...]",
+        help="Tag, or comma-separated tags. Repeatable.",
+    ),
+]
+
+
+@contextmanager
+def memo_text(body: str | None) -> Iterator[str]:
+    """Yield the memo from `body`, stdin or an editor, keeping the draft on error."""
+    if body is not None or not sys.stdin.isatty():
+        yield sys.stdin.read() if body is None else body
+        return
+    fd, name = tempfile.mkstemp(prefix="memo-", suffix=".md")
+    os.close(fd)
+    draft = Path(name)
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    if status := subprocess.run([*shlex.split(editor), str(draft)]).returncode:
+        raise MemosError(f"editor exited with status {status}; memo kept at {draft}")
+    try:
+        yield draft.read_text()
+    except MemosError as error:
+        raise MemosError(f"{error}\nYour memo is saved at {draft}") from None
+    draft.unlink()
+
+
+@app.command()
+def create(
+    body: Annotated[
+        str | None, typer.Argument(metavar="BODY", help="Memo text (Markdown).")
+    ] = None,
+    *,
+    tags: Tags,
+    visibility: Visibility = Visibility.PRIVATE,
+) -> None:
+    """Create a memo from BODY, stdin, or $VISUAL/$EDITOR if neither is given."""
+    with memo_text(body) as text:
+        if text.strip():
+            content = apply_tags(text, tags)
+            payload = {
+                "content": content,
+                "visibility": visibility.upper(),
+                "state": "NORMAL",
+            }
+            memo = api("POST", "memos", body=payload)
+            console.print(
+                Text.assemble(("✓ ", "memos.ok"), "Created ", link(memo_url(memo)))
+            )
+            return
+    note("Aborted: empty memo.")
+    raise typer.Exit(1)
+
+
+@app.command()
+def search(
+    query: Annotated[
+        str | None, typer.Argument(metavar="QUERY", help="Text the memo must contain.")
+    ] = None,
+    *,
+    tags: Tags,
+    limit: Annotated[
+        int, typer.Option("--limit", "-n", min=1, help="Maximum results.")
+    ] = 20,
+) -> None:
+    """List memos containing QUERY and having every given tag, newest first."""
+    conditions = [f"content.contains({cel_string(query)})"] if query else []
+    conditions += [f"{cel_string(tag)} in tags" for tag in tags]
+    memos, has_more = fetch_memos(" && ".join(conditions) or None, limit)
+    if not memos:
+        note("No memos found.")
+        raise typer.Exit(1)
+    show_memos(memos, query)
+    if console.is_terminal:
+        more = f"; use -n {limit * 2} to see more" if has_more else ""
+        note(f"\n{len(memos)} result{'' if len(memos) == 1 else 's'}{more}")
+
+
+@app.command()
+def recent(count: Annotated[int, typer.Argument(min=1, metavar="N")] = 1) -> None:
+    """Show the N most recent memos, newest first."""
+    memos, _ = fetch_memos(None, count)
+    if not memos:
+        note("No memos yet.")
+        raise typer.Exit(1)
+    show_memos(memos)
+
+
+@app.command("open")
+def open_app() -> None:
+    """Open the Memos web app in your browser."""
+    if not webbrowser.open(base_url()):
+        console.print(Text.assemble("Open ", link(base_url())))
+
+
+if __name__ == "__main__":
+    try:
+        app()
+    except MemosError as error:
+        err_console.print(
+            Text.assemble(("memos: ", "memos.error"), str(error)), soft_wrap=True
+        )
+        sys.exit(1)
