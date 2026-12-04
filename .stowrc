@@ -1,3 +1,8 @@
 --target=~
 --verbose=1
 --no-folding
+--ignore=__pycache__
+--ignore=\.venv
+--ignore=\.pytest_cache
+--ignore=\.ruff_cache
+--ignore=\.DS_Store
