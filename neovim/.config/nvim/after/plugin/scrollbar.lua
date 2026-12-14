@@ -3,20 +3,14 @@ local scrollbar = require 'scrollbar'
 scrollbar.setup {
     providers = {
         mini_diff = true,
-        lsp_semantic_tokens = true,
     },
     scrollbar = {
-        enabled = false,
+        preset = 'minimal',
         thumb = {
             -- Make thumb visible against a transparent background
             highlight = { bg = '#3c3c4a' },
+            blend = 0,
         },
-    },
-    minimap = {
-        enabled = true,
-        preset = 'compact',
-        scale = 'fit',
-        placement = { relative = 'editor' },
     },
 }
 

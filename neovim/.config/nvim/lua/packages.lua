@@ -64,6 +64,5 @@ vim.pack.add {
 
 -- Add scrollbar
 vim.pack.add {
-    -- TODO: Drop `version` once v2 lands on main (2026-11-16)
-    { src = 'https://github.com/petertriho/nvim-scrollbar', version = 'refactor/v2' },
+    { src = 'https://github.com/petertriho/nvim-scrollbar' },
 }
